@@ -1,4 +1,3 @@
-
 #include <iostream>
 #include <winsock2.h>
 #include <thread>
@@ -8,79 +7,128 @@
 
 using namespace std;
 
-SOCKET clientSocket;
-sockaddr_in serverAddr;
+struct ReceiverArgs {
+    SOCKET socket;
+    HANDLE stopEvent;
+};
 
-void receiveMessages() {
-    char buffer[1024];
+DWORD WINAPI receiveMessages(LPVOID argument)
+{
+    const ReceiverArgs& args = *static_cast<const ReceiverArgs*>(argument);
+    char buffer[2048];
 
-    while (true) {
-        sockaddr_in senderAddr;
-        int senderSize = sizeof(senderAddr);
+    while (WaitForSingleObject(args.stopEvent, 0) == WAIT_TIMEOUT) {
+        fd_set readable;
+        FD_ZERO(&readable);
+        FD_SET(args.socket, &readable);
 
-        int bytesReceived = recvfrom(
-            clientSocket,
-            buffer,
-            sizeof(buffer),
-            0,
-            (sockaddr*)&senderAddr,
-            &senderSize
-        );
+        // Check for an exit request at least every 200 ms.
+        timeval timeout = {};
+        timeout.tv_usec = 200000;
 
-        if (bytesReceived == SOCKET_ERROR) {
+        int ready = select(0, &readable, NULL, NULL, &timeout);
+        if (ready == SOCKET_ERROR) {
+            cerr << "\nCould not check for incoming messages.\n";
+            break;
+        }
+        if (ready == 0)
+            continue;
+
+        int received = recv(args.socket, buffer, sizeof(buffer), 0);
+        if (received == SOCKET_ERROR) {
+            int error = WSAGetLastError();
+            if (error == WSAECONNRESET || error == WSAEMSGSIZE)
+                continue;
+
+            cerr << "\nReceive failed with error " << error << '\n';
             break;
         }
 
-        cout << "\n" << string(buffer, bytesReceived) << endl;
-        cout << "You: ";
-        cout.flush();
+        if (received > 0) {
+            cout << '\n' << string(buffer, received)
+                 << "\nYou: " << flush;
+        }
     }
+
+    return 0;
 }
 
-int main() {
+int main()
+{
     WSADATA wsa;
-    WSAStartup(MAKEWORD(2, 2), &wsa);
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
+        cerr << "Winsock initialization failed.\n";
+        return 1;
+    }
 
-    clientSocket = socket(AF_INET, SOCK_DGRAM, 0);
+    SOCKET client = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (client == INVALID_SOCKET) {
+        cerr << "Socket creation failed.\n";
+        WSACleanup();
+        return 1;
+    }
 
-    serverAddr.sin_family = AF_INET;
-    serverAddr.sin_port = htons(8085);
-    serverAddr.sin_addr.s_addr = inet_addr("127.0.0.1");
+    sockaddr_in server = {};
+    server.sin_family = AF_INET;
+    server.sin_port = htons(8085);
+    server.sin_addr.s_addr = inet_addr("127.0.0.1");
 
-    cout << "Connected to UDP Chat Server!" << endl;
-    cout << "Type exit to close the chat." << endl;
+    // For UDP, connect sets the default peer for send() and recv().
+    if (connect(client, reinterpret_cast<sockaddr*>(&server),
+                sizeof(server)) == SOCKET_ERROR ||
+        send(client, "", 0, 0) == SOCKET_ERROR) {
+        cerr << "Could not set up the UDP socket.\n";
+        closesocket(client);
+        WSACleanup();
+        return 1;
+    }
 
-    thread receiver(receiveMessages);
+    HANDLE stopEvent = CreateEvent(NULL, TRUE, FALSE, NULL);
+    if (stopEvent == NULL) {
+        cerr << "Could not create the receiver stop event.\n";
+        closesocket(client);
+        WSACleanup();
+        return 1;
+    }
+
+    ReceiverArgs args = {client, stopEvent};
+    HANDLE receiver = CreateThread(NULL, 0, receiveMessages, &args, 0, NULL);
+    if (receiver == NULL) {
+        cerr << "Could not start the receiver thread.\n";
+        CloseHandle(stopEvent);
+        closesocket(client);
+        WSACleanup();
+        return 1;
+    }
+
+    cout << "UDP chat on port 8085. Type exit to close.\n";
 
     string message;
-
     while (true) {
-        cout << "You: ";
-        getline(cin, message);
-
-        if (message == "exit") {
+        cout << "You: " << flush;
+        if (!getline(cin, message) || message == "exit")
             break;
+
+        if (message.empty())
+            continue;
+
+        if (message.size() > 1024) {
+            cerr << "Message is too long. Maximum size is 1024 bytes.\n";
+            continue;
         }
 
-        int sent = sendto(
-            clientSocket,
-            message.c_str(),
-            (int)message.length(),
-            0,
-            (sockaddr*)&serverAddr,
-            sizeof(serverAddr)
-        );
-
-        if (sent == SOCKET_ERROR) {
-            cout << "Message sending failed!" << endl;
+        if (send(client, message.c_str(),
+                 static_cast<int>(message.size()), 0) == SOCKET_ERROR) {
+            cerr << "Message sending failed.\n";
             break;
         }
     }
 
-    closesocket(clientSocket);
-    receiver.join();
-
+    SetEvent(stopEvent);
+    WaitForSingleObject(receiver, INFINITE);
+    CloseHandle(receiver);
+    CloseHandle(stopEvent);
+    closesocket(client);
     WSACleanup();
-
     return 0;
 }

@@ -37,28 +37,36 @@ int main()
     cout << "Client connected!" << endl;
 
     // Receive hello message
-    char message[1024] = {0};
+        // Read exactly the requested number of bytes from TCP.
+    auto recvExact = [client](char* buffer, int length) {
+        int total = 0;
+        while (total < length) {
+            int received = recv(client, buffer + total, length - total, 0);
+            if (received <= 0)
+                return false;
 
-    int bytes = recv(client, message, sizeof(message) - 1, 0);
+            total += received;
+        }
+        return true;
+    };
 
-    if (bytes > 0)
+    // Read exactly the number of bytes sent by the client's greeting.
+    const char greeting[] = "Hello Server! This is TCP communication.";
+    char message[sizeof(greeting)] = {};
+
+    long long fileSize = 0;
+    if (!recvExact(message, sizeof(message) - 1) ||
+        !recvExact(reinterpret_cast<char*>(&fileSize), sizeof(fileSize)) ||
+        fileSize < 0)
     {
-        message[bytes] = '\0';
-        cout << "Message received: " << message << endl;
-    }
-
-    // Receive file size
-    long long fileSize;
-    int received = recv(client, (char*)&fileSize, sizeof(fileSize), MSG_WAITALL);
-
-    if (received != sizeof(fileSize))
-    {
-        cout << "File size reception failed!" << endl;
+        cout << "Failed to receive greeting or file size!" << endl;
         closesocket(client);
         closesocket(server);
         WSACleanup();
         return 1;
     }
+
+    cout << "Message received: " << message << endl;
 
     // Receive file
     ofstream outputFile("received_file.txt", ios::binary);

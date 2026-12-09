@@ -1,125 +1,141 @@
-
 #include <iostream>
 #include <cmath>
 #include <winsock2.h>
+
 using namespace std;
 
 #pragma comment(lib, "ws2_32.lib")
 
+bool sendAll(SOCKET sock, const char* data, int length)
+{
+    while (length > 0) {
+        int sent = send(sock, data, length, 0);
+        if (sent <= 0)
+            return false;
+
+        data += sent;
+        length -= sent;
+    }
+    return true;
+}
+
+bool recvExact(SOCKET sock, char* data, int length)
+{
+    while (length > 0) {
+        int received = recv(sock, data, length, 0);
+        if (received <= 0)
+            return false;
+
+        data += received;
+        length -= received;
+    }
+    return true;
+}
+
+bool serveRequest(SOCKET client)
+{
+    int choice = 0;
+    double a = 0, b = 0, result = 0;
+
+    if (!recvExact(client, reinterpret_cast<char*>(&choice), sizeof(choice)) ||
+        !recvExact(client, reinterpret_cast<char*>(&a), sizeof(a))) {
+        return false;
+    }
+
+    if (choice >= 1 && choice <= 4 &&
+        !recvExact(client, reinterpret_cast<char*>(&b), sizeof(b))) {
+        return false;
+    }
+
+    const double pi = 3.141592653589793;
+    const double radians = a * (pi / 180.0);
+    char status = '0';
+
+    switch (choice) {
+        case 1:
+            result = a + b;
+            break;
+        case 2:
+            result = a - b;
+            break;
+        case 3:
+            result = a * b;
+            break;
+        case 4:
+            if (b == 0)
+                status = '1';
+            else
+                result = a / b;
+            break;
+        case 5:
+            result = sin(radians);
+            break;
+        case 6:
+            result = cos(radians);
+            break;
+        case 7:
+            if (fabs(cos(radians)) < 1e-10)
+                status = '2';
+            else
+                result = tan(radians);
+            break;
+        default:
+            status = '3';
+            break;
+    }
+
+    return sendAll(client, &status, sizeof(status)) &&
+           (status != '0' ||
+            sendAll(client, reinterpret_cast<const char*>(&result), sizeof(result)));
+}
+
 int main()
 {
     WSADATA wsa;
-    SOCKET server, client;
-    sockaddr_in address;
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
+        cerr << "Winsock initialization failed.\n";
+        return 1;
+    }
 
-    int choice;
-    double a, b, result = 0;
-    char response[100];
+    SOCKET server = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (server == INVALID_SOCKET) {
+        cerr << "Socket creation failed.\n";
+        WSACleanup();
+        return 1;
+    }
 
-    // Initialize Winsock
-    WSAStartup(MAKEWORD(2, 2), &wsa);
-
-    // Create TCP socket
-    server = socket(AF_INET, SOCK_STREAM, 0);
-
-    // Configure server address
+    sockaddr_in address = {};
     address.sin_family = AF_INET;
     address.sin_port = htons(8081);
     address.sin_addr.s_addr = INADDR_ANY;
 
-    // Bind and listen
-    bind(server, (sockaddr*)&address, sizeof(address));
-    listen(server, 1);
+    if (bind(server, reinterpret_cast<sockaddr*>(&address),
+             sizeof(address)) == SOCKET_ERROR ||
+        listen(server, 1) == SOCKET_ERROR) {
+        cerr << "Could not listen on port 8081.\n";
+        closesocket(server);
+        WSACleanup();
+        return 1;
+    }
 
     cout << "Calculator server waiting..." << endl;
+    SOCKET client = accept(server, NULL, NULL);
 
-    // Accept client
-    client = accept(server, NULL, NULL);
-
-    cout << "Client connected!" << endl;
-
-    // Receive operation choice
-    recv(client, (char*)&choice, sizeof(choice), MSG_WAITALL);
-
-    // Receive first number
-    recv(client, (char*)&a, sizeof(a), MSG_WAITALL);
-
-    // Receive second number only for arithmetic
-    if (choice >= 1 && choice <= 4)
-        recv(client, (char*)&b, sizeof(b), MSG_WAITALL);
-
-    // Perform calculation
-    switch (choice)
-    {
-        case 1:
-            result = a + b;
-            break;
-
-        case 2:
-            result = a - b;
-            break;
-
-        case 3:
-            result = a * b;
-            break;
-
-        case 4:
-            if (b == 0)
-            {
-                strcpy(response, "Error: Division by zero");
-                send(client, response, sizeof(response), 0);
-                break;
-            }
-            result = a / b;
-            break;
-
-        case 5:
-            result = sin(a * 3.141592653589793 / 180);
-            break;
-
-        case 6:
-            result = cos(a * 3.141592653589793 / 180);
-            break;
-
-        case 7:
-            if (fabs(cos(a * 3.141592653589793 / 180)) < 1e-10)
-            {
-                strcpy(response, "Error: Tan is undefined");
-                send(client, response, sizeof(response), 0);
-                break;
-            }
-            result = tan(a * 3.141592653589793 / 180);
-            break;
-
-        default:
-            strcpy(response, "Invalid operation");
-            send(client, response, sizeof(response), 0);
-            break;
+    if (client == INVALID_SOCKET) {
+        cerr << "Could not accept the client.\n";
+        closesocket(server);
+        WSACleanup();
+        return 1;
     }
 
-    if (choice >= 1 && choice <= 7)
-    {
-        if (choice == 4 && b == 0)
-        {
-            // Error already sent
-        }
-        else if (choice == 7 &&
-                 fabs(cos(a * 3.141592653589793 / 180)) < 1e-10)
-        {
-            // Error already sent
-        }
-        else
-        {
-            snprintf(response, sizeof(response), "%.6f", result);
-            send(client, response, sizeof(response), 0);
-        }
-    }
-
-    cout << "Calculation completed." << endl;
+    bool success = serveRequest(client);
+    if (success)
+        cout << "Response sent.\n";
+    else
+        cerr << "Could not complete the request.\n";
 
     closesocket(client);
     closesocket(server);
     WSACleanup();
-
-    return 0;
+    return success ? 0 : 1;
 }
